@@ -1,0 +1,7 @@
+paramiko>=3.4.0
+requests>=2.31.0
+python-dotenv>=1.0.0
+
+# Test dependencies (offline test suite)
+pytest>=8.0.0
+hypothesis>=6.100.0
