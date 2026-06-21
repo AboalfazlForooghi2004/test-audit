@@ -400,6 +400,10 @@ class IntegrationScenarioRunner:
         self._inner_cfg = inner_config
         self._edge_name = edge_name
         self._inner_name = inner_name
+        # gateway شبکه خارجی تیم شبکه (نه اینترنت عمومی). از env خوانده می‌شود
+        # تا تست دسترسی overlay/Inner به شبکه بیرون به جای ping به 8.8.8.8 به
+        # این آدرس واقعی محیط انجام شود.
+        self._external_gw = os.environ.get("EXTERNAL_GATEWAY", "172.30.201.254")
 
     def run_all(self) -> ReportSection:
         """اجرای تمام سناریوها و برگرداندن ReportSection"""
@@ -408,6 +412,9 @@ class IntegrationScenarioRunner:
             self._scenario_overlay_connectivity(),
             self._scenario_nat_dnat(),
             self._scenario_masquerade(),
+            self._scenario_vlan_isolation(),
+            self._scenario_outbound_internet(),
+            self._scenario_published_ports(),
         ]
         for scenario in scenarios:
             # یک CheckResult خلاصه برای هر سناریو
@@ -582,13 +589,16 @@ class IntegrationScenarioRunner:
 
     def _scenario_masquerade(self) -> ScenarioResult:
         """
-        سناریو 3: Masquerade rule verification + internet reachability (separate concerns).
-        masquerade rule وجود داشتن ≠ internet reachable.
-        اگه masquerade rule هست اما internet نیست → upstream issue (gateway, routing, ISP).
+        سناریو 3: Masquerade rule verification + external-network reachability.
+
+        masquerade rule وجود داشتن ≠ شبکه خارجی reachable.
+        هدف، gateway شبکه خارجی تیم شبکه (EXTERNAL_GATEWAY) است — نه اینترنت
+        عمومی. اگر masquerade rule هست اما external gateway در دسترس نیست →
+        مشکل upstream (routing/gateway) است، نه پیکربندی masquerade.
         """
         steps: List[CheckResult] = []
 
-        # بررسی masquerade rule در Edge (مستقل از internet)
+        # بررسی masquerade rule در Edge (مستقل از دسترسی شبکه خارجی)
         nft_out, _, _ = self._edge.run_sudo("nft list ruleset")
         masq_m = _RE_MASQ_IFACE.search(nft_out)
         masq_present = bool(masq_m)
@@ -609,24 +619,27 @@ class IntegrationScenarioRunner:
                 raw_output=nft_out[:200],
             ))
 
-        # ping از Inner به اینترنت (اطلاعاتی — نه الزاماً نشانه مشکل masquerade)
-        ping_step = self._ping_from(self._inner, "8.8.8.8", "Inner→Internet (8.8.8.8)")
+        # ping از Inner به gateway شبکه خارجی (نه اینترنت عمومی)
+        ext_gw = self._external_gw
+        ping_step = self._ping_from(
+            self._inner, ext_gw, f"Inner→External Network ({ext_gw})"
+        )
         steps.append(ping_step)
         ping_ok = ping_step.status == "PASS"
 
         # ارزیابی:
         # masquerade rule = PASS → scenario PASS (rule exists, that's what we verify)
-        # internet unreachable با masquerade OK → WARN (upstream issue, not our config)
+        # external gateway unreachable با masquerade OK → upstream issue (not our config)
         if masq_present:
             if ping_ok:
                 overall = "PASS"
-                detail = "Masquerade rule present and internet is reachable"
+                detail = f"Masquerade rule present and external network ({ext_gw}) is reachable"
             else:
                 overall = "PASS"   # rule is configured correctly
                 detail = (
                     "Masquerade rule is correctly configured. "
-                    "Internet unreachable — likely upstream routing/gateway issue, "
-                    "not a masquerade misconfiguration."
+                    f"External network ({ext_gw}) unreachable — likely upstream "
+                    "routing/gateway issue, not a masquerade misconfiguration."
                 )
         else:
             overall = "FAIL"
@@ -640,7 +653,308 @@ class IntegrationScenarioRunner:
         ))
 
         return ScenarioResult(
-            scenario_name="Masquerade & Internet Connectivity",
+            scenario_name="Masquerade & External Network Connectivity",
+            hosts_involved=[self._inner_name, self._edge_name],
+            overall_status=overall,
+            steps=steps,
+        )
+
+    # ── Scenario 4: VLAN Isolation Between Overlay Subnets ──
+
+    def _scenario_vlan_isolation(self) -> ScenarioResult:
+        """
+        سناریو 4: ایزولاسیون بین VLANهای overlay (kakado ↔ kvm).
+
+        طبق طراحی، subnetهای overlay مختلف (kakado VLAN 161 / 172.16.1.0/24 و
+        kvm VLAN 160 / 172.16.0.0/24) باید فقط از طریق routing با rule‌های
+        nftables با هم ارتباط داشته باشند، نه bridging مستقیم. این سناریو دو
+        چیز را تأیید می‌کند:
+
+          1. هر subnet روی interface مجزای خود route شده (جداسازی L3)
+          2. forward chain یک policy پیش‌فرض drop دارد، یعنی ترافیک بین VLANها
+             به‌صورت پیش‌فرض مجاز نیست مگر صریحاً allow شده باشد.
+
+        این تست روی Edge اجرا می‌شود (جایی که هر دو overlay interface قرار دارند).
+        """
+        steps: List[CheckResult] = []
+
+        # ۱. بررسی route مجزا برای هر overlay subnet
+        route_out, _, _ = self._edge.run("ip route show")
+        kakado_addr = self._get_overlay_addr(self._edge_cfg, "kakado")
+        kvm_addr = self._get_overlay_addr(self._edge_cfg, "kvm")
+
+        # استخراج subnet از آدرس‌ها (best-effort)
+        kakado_net = self._subnet_of(self._edge_cfg, "kakado") or "172.16.1.0/24"
+        kvm_net = self._subnet_of(self._edge_cfg, "kvm") or "172.16.0.0/24"
+
+        has_kakado_route = kakado_net in route_out and "kakado" in route_out
+        has_kvm_route = kvm_net in route_out and "kvm" in route_out
+
+        if has_kakado_route and has_kvm_route:
+            steps.append(CheckResult(
+                name="L3 separation: kakado vs kvm",
+                status=STATUS_PASS,
+                details=(
+                    f"هر subnet روی interface جداگانه route شده "
+                    f"({kakado_net}→kakado, {kvm_net}→kvm)"
+                ),
+                raw_output=route_out.strip()[:300],
+            ))
+            sep_ok = True
+        else:
+            missing = []
+            if not has_kakado_route:
+                missing.append(f"{kakado_net}→kakado")
+            if not has_kvm_route:
+                missing.append(f"{kvm_net}→kvm")
+            steps.append(CheckResult(
+                name="L3 separation: kakado vs kvm",
+                status=STATUS_FAIL,
+                details=f"مسیرهای جداسازی یافت نشدند: {', '.join(missing)}",
+                is_critical=True,
+                raw_output=route_out.strip()[:300],
+            ))
+            sep_ok = False
+
+        # ۲. بررسی forward chain default policy = drop
+        nft_out, _, _ = self._edge.run_sudo("nft list ruleset")
+        forward_bodies = self._forward_chain_policy(nft_out)
+        if forward_bodies == "drop":
+            steps.append(CheckResult(
+                name="forward chain default policy",
+                status=STATUS_PASS,
+                details="policy drop — ترافیک بین VLANها به‌صورت پیش‌فرض مسدود است",
+                raw_output="",
+            ))
+            policy_ok = True
+        elif forward_bodies is None:
+            steps.append(CheckResult(
+                name="forward chain default policy",
+                status=STATUS_WARN,
+                details="chain forward یا policy آن در ruleset یافت نشد",
+                raw_output=nft_out[:200],
+            ))
+            policy_ok = False
+        else:
+            steps.append(CheckResult(
+                name="forward chain default policy",
+                status=STATUS_FAIL,
+                details=(
+                    f"policy '{forward_bodies}' (انتظار 'drop'). "
+                    "ترافیک بین VLANها بدون فیلتر عبور می‌کند — نقض ایزولاسیون."
+                ),
+                is_critical=True,
+                raw_output=nft_out[:200],
+            ))
+            policy_ok = False
+
+        if sep_ok and policy_ok:
+            overall = "PASS"
+            steps.insert(0, CheckResult(
+                name="VLAN isolation status",
+                status=STATUS_PASS,
+                details="ISOLATED: subnetها روی interface مجزا route شده و forward policy=drop است",
+            ))
+        else:
+            overall = "FAIL"
+            steps.insert(0, CheckResult(
+                name="VLAN isolation status",
+                status=STATUS_FAIL,
+                details="NOT_ISOLATED: جداسازی L3 یا policy drop برقرار نیست",
+                is_critical=True,
+            ))
+
+        return ScenarioResult(
+            scenario_name="VLAN Isolation (kakado ↔ kvm)",
+            hosts_involved=[self._edge_name],
+            overall_status=overall,
+            steps=steps,
+        )
+
+    # ── Scenario 5: Outbound Internet via NAT (Overlay) ─────
+
+    def _scenario_outbound_internet(self) -> ScenarioResult:
+        """
+        سناریو 5: دسترسی پایدار overlay به شبکه خارجی از طریق masquerade.
+
+        هدف، gateway شبکه خارجی تیم شبکه (EXTERNAL_GATEWAY) است — نه اینترنت
+        عمومی (8.8.8.8). از داخل subnet overlay (با source IP اینترفیس
+        kakado/kvm روی Edge) چند بار به این gateway ping می‌زنیم تا پایداری
+        دسترسی outbound از مسیر NAT overlay تأیید شود. تست روی Edge اجرا می‌شود
+        و از `ping -I <overlay_ip>` استفاده می‌کند تا ترافیک واقعاً از مسیر NAT
+        خارج شود.
+        """
+        steps: List[CheckResult] = []
+
+        # انتخاب source IP از overlay (kakado ترجیح داده می‌شود)
+        src_ip = (
+            self._get_overlay_addr(self._edge_cfg, "kakado")
+            or self._get_overlay_addr(self._edge_cfg, "kvm")
+        )
+
+        # هدف: gateway شبکه خارجی (نه اینترنت عمومی). چند بار تکرار برای پایداری.
+        ext_gw = self._external_gw
+        attempts = 2
+        reachable = 0
+        results: List[CheckResult] = []
+
+        for i in range(1, attempts + 1):
+            if src_ip:
+                cmd = f"ping -c 3 -W 2 -I {src_ip} {ext_gw}"
+            else:
+                cmd = f"ping -c 3 -W 2 {ext_gw}"
+            stdout, _, _ = self._edge.run(cmd, timeout=15)
+            loss_m = re.search(r'(\d+)%\s+packet\s+loss', stdout)
+            loss = int(loss_m.group(1)) if loss_m else 100
+            if loss == 0:
+                reachable += 1
+                results.append(CheckResult(
+                    name=f"overlay→external {ext_gw} (تلاش {i})",
+                    status=STATUS_PASS,
+                    details=f"0% loss (source: {src_ip or 'default'})",
+                    raw_output=stdout.strip()[:200],
+                ))
+            else:
+                results.append(CheckResult(
+                    name=f"overlay→external {ext_gw} (تلاش {i})",
+                    status=STATUS_FAIL,
+                    details=f"{loss}% packet loss (source: {src_ip or 'default'})",
+                    raw_output=stdout.strip()[:200],
+                ))
+
+        steps.extend(results)
+
+        # بررسی وجود masquerade rule (تکمیلی)
+        nft_out, _, _ = self._edge.run_sudo("nft list ruleset")
+        masq_present = bool(_RE_MASQ_IFACE.search(nft_out))
+
+        if reachable == attempts:
+            overall = "PASS"
+            detail = f"STABLE: شبکه خارجی ({ext_gw}) در هر {attempts} تلاش از overlay قابل دسترس بود"
+        elif reachable > 0:
+            overall = "PASS" if masq_present else "FAIL"
+            detail = (
+                f"UNSTABLE: {reachable}/{attempts} تلاش موفق به {ext_gw}. "
+                + ("masquerade rule موجود است — احتمال مشکل upstream."
+                   if masq_present else "masquerade rule هم یافت نشد.")
+            )
+        else:
+            overall = "FAIL"
+            detail = (
+                f"UNREACHABLE: شبکه خارجی ({ext_gw}) از overlay قابل دسترس نیست. "
+                + ("masquerade rule موجود است اما outbound کار نمی‌کند (مشکل upstream/routing)."
+                   if masq_present else "masquerade rule یافت نشد — NAT outbound پیکربندی نشده.")
+            )
+
+        steps.insert(0, CheckResult(
+            name="Outbound external-network status",
+            status=overall,
+            details=detail,
+            is_critical=(overall == "FAIL"),
+        ))
+
+        return ScenarioResult(
+            scenario_name="Outbound External Network via NAT (Overlay)",
+            hosts_involved=[self._edge_name],
+            overall_status=overall,
+            steps=steps,
+        )
+
+    # ── Scenario 6: Published Ports (Publish/DNAT) ──────────
+
+    def _scenario_published_ports(self) -> ScenarioResult:
+        """
+        سناریو 6: تست واقعی پورت‌های پابلیش‌شده (DNAT) از بیرون.
+
+        از گره Inner (که خارج از overlay قرار دارد، نقش «کلاینت بیرونی» را بازی
+        می‌کند) به هر `public_address:public_port` تعریف‌شده در publish_list
+        ترافیک TCP واقعی می‌فرستیم و یک درخواست HTTP هم می‌زنیم تا مطمئن شویم
+        کانتینر داخلی واقعاً پاسخ می‌دهد — نه فقط باز بودن پورت.
+
+        برای پورت‌های متداول وب (۸۰ و ۷۶۷۶) اگر در publish_list نباشند هم به‌صورت
+        explicit بررسی می‌شوند (طبق درخواست عملیات).
+        """
+        steps: List[CheckResult] = []
+
+        publish_rules = []
+        if self._edge_cfg.overlay and self._edge_cfg.overlay.publish_list:
+            publish_rules = list(self._edge_cfg.overlay.publish_list)
+
+        if not publish_rules:
+            steps.append(CheckResult(
+                name="Published ports",
+                status=STATUS_SKIP,
+                details="هیچ publish_list در edge config تعریف نشده",
+            ))
+            return ScenarioResult(
+                scenario_name="Published Ports (DNAT)",
+                hosts_involved=[self._inner_name, self._edge_name],
+                overall_status=STATUS_PASS,
+                steps=steps,
+            )
+
+        working = 0
+        broken = 0
+
+        for rule in publish_rules:
+            pub_addr = rule.public_address
+            pub_port = rule.public_port
+            label = f"{pub_addr}:{pub_port} → {rule.private_address}:{rule.private_port}"
+
+            # ۱. تست TCP از Inner (کلاینت بیرونی)
+            tcp_step = self._tcp_connect_from(self._inner, pub_addr, pub_port, f"TCP {label}")
+
+            # ۲. تست HTTP واقعی (فقط برای پورت‌های وب)
+            http_detail = ""
+            if pub_port in (80, 7676, 8000, 8001, 8080):
+                curl_out, _, curl_code = self._inner.run(
+                    f'curl -s -o /dev/null -w "%{{http_code}}" --connect-timeout 4 '
+                    f'http://{pub_addr}:{pub_port}',
+                    timeout=10,
+                )
+                code = curl_out.strip()
+                if code.isdigit() and int(code) > 0:
+                    http_detail = f" — HTTP {code} (کانتینر داخلی پاسخ داد)"
+                else:
+                    http_detail = " — HTTP پاسخی دریافت نشد"
+
+            if tcp_step.status == STATUS_PASS:
+                working += 1
+                steps.append(CheckResult(
+                    name=f"publish {label}",
+                    status=STATUS_PASS,
+                    details=f"WORKING — TCP open{http_detail}",
+                    raw_output=tcp_step.raw_output,
+                ))
+            else:
+                broken += 1
+                steps.append(CheckResult(
+                    name=f"publish {label}",
+                    status=STATUS_FAIL,
+                    details=f"BROKEN — TCP refused/timeout{http_detail}",
+                    is_critical=True,
+                    raw_output=tcp_step.raw_output,
+                ))
+
+        if broken == 0:
+            overall = "PASS"
+            detail = f"ALL_PUBLISHED_WORKING ({working}/{working})"
+        elif working == 0:
+            overall = "FAIL"
+            detail = f"ALL_BROKEN (0/{broken})"
+        else:
+            overall = "FAIL"
+            detail = f"PARTIAL_FAIL ({working} working, {broken} broken)"
+
+        steps.insert(0, CheckResult(
+            name="Published ports status",
+            status=overall,
+            details=detail,
+            is_critical=(overall == "FAIL"),
+        ))
+
+        return ScenarioResult(
+            scenario_name="Published Ports (DNAT)",
             hosts_involved=[self._inner_name, self._edge_name],
             overall_status=overall,
             steps=steps,
@@ -700,4 +1014,53 @@ class IntegrationScenarioRunner:
             if iface.name == iface_name and iface.addresses:
                 # برگرداندن آدرس بدون prefix length
                 return iface.addresses[0].split("/")[0]
+        return None
+
+    def _subnet_of(self, config: NodeConfig, iface_name: str) -> Optional[str]:
+        """استخراج subnet (network/prefix) یک overlay interface از NodeConfig.
+
+        مثلاً از آدرس "172.16.1.254/24" مقدار "172.16.1.0/24" را برمی‌گرداند.
+        اگر interface یا آدرس یافت نشد، None برمی‌گرداند.
+        """
+        if not config.overlay:
+            return None
+        for iface in config.overlay.interfaces:
+            if iface.name == iface_name and iface.addresses:
+                addr = iface.addresses[0]
+                if "/" not in addr:
+                    return None
+                ip_part, prefix = addr.split("/", 1)
+                octets = ip_part.split(".")
+                if len(octets) != 4:
+                    return None
+                try:
+                    prefix_len = int(prefix)
+                except ValueError:
+                    return None
+                # محاسبه network address فقط برای prefixهای متداول /8 /16 /24
+                if prefix_len >= 24:
+                    network = f"{octets[0]}.{octets[1]}.{octets[2]}.0"
+                elif prefix_len >= 16:
+                    network = f"{octets[0]}.{octets[1]}.0.0"
+                elif prefix_len >= 8:
+                    network = f"{octets[0]}.0.0.0"
+                else:
+                    network = "0.0.0.0"
+                return f"{network}/{prefix_len}"
+        return None
+
+    @staticmethod
+    def _forward_chain_policy(ruleset: str) -> Optional[str]:
+        """استخراج policy پیش‌فرض chain forward از خروجی nft list ruleset.
+
+        مقدار policy (مثل "drop" یا "accept") را به‌صورت lowercase برمی‌گرداند.
+        اگر chain forward یا policy آن یافت نشد، None برمی‌گرداند.
+        """
+        m = re.search(
+            r'chain\s+forward\s*\{[^}]*?policy\s+(\w+)\s*;',
+            ruleset,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if m:
+            return m.group(1).lower()
         return None

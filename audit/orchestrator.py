@@ -131,26 +131,13 @@ class AuditOrchestrator:
             except Exception as exc:
                 log.error("Correlation engine error: %s", exc)
 
-            # ── Phase 1.6: Build compact reports ─────────────
-            for report in all_reports:
-                try:
-                    findings = host_findings.get(report.host_name, [])
-                    node_cfg = node_configs.get(report.host_name)
-                    markdown = self._compact_builder.build(report, findings, node_cfg)
-                    self._reporter.post_comment(markdown, report.host_name)
-                    log.info("Report posted for: %s", report.host_name)
-                except Exception as exc:
-                    log.error("Report build error for %s: %s", report.host_name, exc)
-                    try:
-                        markdown = self._report_builder.build(report)
-                        self._reporter.post_comment(markdown, report.host_name)
-                    except Exception:
-                        pass
-
-            # ── Phase 2: Integration Scenarios ───────────────
+            # ── Phase 1.6: Integration Scenarios (قبل از ساخت گزارش) ──
+            # سناریوها باید قبل از ساخت گزارش‌های per-host اجرا شوند تا نتایج
+            # آن‌ها در همان دو کامنت Edge/Inner ادغام شود.
             edge_host = next((h for h in self._config.hosts if h.role == "edge"), None)
             inner_host = next((h for h in self._config.hosts if h.role == "inner"), None)
 
+            scenario_section: Optional[ReportSection] = None
             if (edge_host and inner_host
                     and edge_host.name in executors
                     and inner_host.name in executors):
@@ -167,21 +154,38 @@ class AuditOrchestrator:
                         inner_name=inner_host.name,
                     )
                     scenario_section = scenario_runner.run_all()
-                    scenario_report = HostReport(
-                        host_name="Integration Scenarios",
-                        host_ip="N/A",
-                        timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        sections=[scenario_section],
-                    )
-                    # فقط دو گزارش per-host (Edge و Inner) در Phase 1.6 به GitLab
-                    # ارسال می‌شوند. نتیجهٔ Integration Scenarios به all_reports
-                    # افزوده می‌شود تا در JSON ذخیره و توسط correlation/diff استفاده
-                    # شود، اما به‌عنوان یک کامنت جداگانهٔ GitLab پست نمی‌شود.
-                    all_reports.append(scenario_report)
+                    # نتایج سناریوها را به section هر دو گزارش per-host اضافه
+                    # می‌کنیم تا در همان دو کامنت Edge/Inner نمایش داده شوند.
+                    for report in all_reports:
+                        if report.connection_error:
+                            continue
+                        if report.host_name in (edge_host.name, inner_host.name):
+                            report.sections.append(
+                                ReportSection(
+                                    title=scenario_section.title,
+                                    checks=list(scenario_section.checks),
+                                )
+                            )
                 except Exception as exc:
                     log.error("Integration scenarios failed: %s", exc)
             else:
                 log.info("[Integration Scenarios] Skipped: need both edge and inner executors.")
+
+            # ── Phase 1.7: Build compact reports ─────────────
+            for report in all_reports:
+                try:
+                    findings = host_findings.get(report.host_name, [])
+                    node_cfg = node_configs.get(report.host_name)
+                    markdown = self._compact_builder.build(report, findings, node_cfg)
+                    self._reporter.post_comment(markdown, report.host_name)
+                    log.info("Report posted for: %s", report.host_name)
+                except Exception as exc:
+                    log.error("Report build error for %s: %s", report.host_name, exc)
+                    try:
+                        markdown = self._report_builder.build(report)
+                        self._reporter.post_comment(markdown, report.host_name)
+                    except Exception:
+                        pass
 
         finally:
             # ── Phase 3: بستن SSH connections ────────────────
@@ -308,7 +312,7 @@ class AuditOrchestrator:
                 ServiceChecker(executor, "edge"),
                 OVSConfigChecker(executor, "edge", node_cfg),
                 OVSChecker(executor, "edge", node_cfg),
-                NFTablesChecker(executor, "edge"),
+                NFTablesChecker(executor, "edge", node_config=node_cfg),
                 RoutingChecker(executor, "edge", node_cfg),
                 ConnectivityChecker(executor, "edge", peer_ip=peer_ip),
                 DNSChecker(executor, node_cfg),

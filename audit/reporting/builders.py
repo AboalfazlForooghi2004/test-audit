@@ -333,10 +333,18 @@ class CompactReportBuilder:
             ])
 
         # ── شمارش کلی ────────────────────────────────────────
-        total = sum(len(s.checks) for s in report.sections)
-        passed = sum(1 for s in report.sections for c in s.checks if c.status == "PASS")
-        failed = sum(1 for s in report.sections for c in s.checks if c.status == "FAIL")
-        warned = sum(1 for s in report.sections for c in s.checks if c.status == "WARN")
+        # توجه: خطوط جداکننده/سرتیتر (مثل «─── Layer 1 ───») به‌صورت check با
+        # وضعیت SKIP و details خالی ساخته می‌شوند. این‌ها بررسی واقعی نیستند، پس
+        # از شمارش حذف می‌شوند تا total = passed + failed + warned + skipped دقیق بماند.
+        all_checks = [
+            c for s in report.sections for c in s.checks
+            if c.details.strip() or c.status != "SKIP"
+        ]
+        total = len(all_checks)
+        passed = sum(1 for c in all_checks if c.status == "PASS")
+        failed = sum(1 for c in all_checks if c.status == "FAIL")
+        warned = sum(1 for c in all_checks if c.status == "WARN")
+        skipped = sum(1 for c in all_checks if c.status == "SKIP")
 
         if failed > 0:
             overall_badge = f"❌ {failed} مشکل بحرانی"
@@ -359,14 +367,26 @@ class CompactReportBuilder:
         ]
 
         # ── ۲. خلاصه اجرایی ──────────────────────────────────
-        lines += [
-            "## 📊 خلاصه اجرایی",
-            "",
-            "| کل بررسی‌ها | ✅ موفق | ❌ ناموفق | ⚠️ هشدار |",
-            "|:---:|:---:|:---:|:---:|",
-            f"| {total} | {passed} | {failed} | {warned} |",
-            "",
-        ]
+        # اگر check‌های SKIP وجود داشت، ستون آن را هم نشان می‌دهیم تا جمع
+        # ستون‌ها دقیقاً برابر «کل بررسی‌ها» باشد.
+        if skipped > 0:
+            lines += [
+                "## 📊 خلاصه اجرایی",
+                "",
+                "| کل بررسی‌ها | ✅ موفق | ❌ ناموفق | ⚠️ هشدار | ⏭️ رد‌شده |",
+                "|:---:|:---:|:---:|:---:|:---:|",
+                f"| {total} | {passed} | {failed} | {warned} | {skipped} |",
+                "",
+            ]
+        else:
+            lines += [
+                "## 📊 خلاصه اجرایی",
+                "",
+                "| کل بررسی‌ها | ✅ موفق | ❌ ناموفق | ⚠️ هشدار |",
+                "|:---:|:---:|:---:|:---:|",
+                f"| {total} | {passed} | {failed} | {warned} |",
+                "",
+            ]
 
         # ── ۳. بخش‌ها (مرتب‌شده بر اساس اولویت SECTION_MAP) ──
         def _sort_key(s: ReportSection) -> float:

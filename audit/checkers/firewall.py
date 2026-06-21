@@ -27,6 +27,7 @@ from typing import List, Optional
 from audit.constants import STATUS_FAIL, STATUS_PASS, STATUS_WARN
 from audit.models import (
     CheckResult,
+    NodeConfig,
     ReportSection,
 )
 from audit.patterns import (
@@ -56,9 +57,15 @@ class NFTablesChecker:
         executor: CommandExecutor,
         role: str,
         local_executor: Optional[object] = None,
+        node_config: Optional[NodeConfig] = None,
     ):
         self._exec = executor
         self._role = role  # "edge" | "inner"
+        # NodeConfig برای بررسی‌های config-driven: اطمینان از اینکه access_list و
+        # publish_list تعریف‌شده در config.json واقعاً در ruleset فعال nftables
+        # اعمال شده‌اند. اگر None باشد، این بررسی‌ها skip می‌شوند و رفتار قبلی
+        # (structure-only) حفظ می‌شود.
+        self._node_config = node_config
         # executor محلی برای تست عملکردی DNAT — این تست باید از دیدِ یک کلاینت
         # بیرونی (همان ماشینی که اسکریپت اجرا می‌شود) انجام شود، نه از روی Edge؛
         # چون DNAT در prerouting روی ترافیک محلیِ خود Edge اعمال نمی‌شود. اگر
@@ -88,11 +95,18 @@ class NFTablesChecker:
             checks.append(self._check_snat(ruleset))
             checks.append(self._check_dnat(ruleset))
             checks.append(self._check_dnat_functional(ruleset))
+            # بررسی‌های config-driven — فقط اگر NodeConfig موجود بود
+            if self._node_config and self._node_config.overlay:
+                checks.append(self._check_publish_list_applied(ruleset))
+                checks.append(self._check_access_list_applied(ruleset))
             # input chain policy اختیاری است — WARN فقط اگر chain وجود داشت ولی policy غلط بود
         else:
             # inner
             checks.append(self._check_ruleset_empty(ruleset))
             checks.append(self._check_iptables_accept())
+            # بررسی config-driven access_list برای inner هم (اگر تعریف شده باشد)
+            if self._node_config and self._node_config.overlay:
+                checks.append(self._check_access_list_applied(ruleset))
 
         return ReportSection(title="Firewall (nftables)", checks=checks)
 
@@ -500,6 +514,131 @@ class NFTablesChecker:
                            details=f"{len(reachable)}/{total} published endpoint(s) reachable; "
                                    f"unreachable: {', '.join(unreachable[:5])}",
                            raw_output=all_content.strip()[:300])
+
+    # --- Config-driven checks (access_list / publish_list vs actual ruleset) ---
+
+    def _check_publish_list_applied(self, ruleset: str) -> CheckResult:
+        """تأیید config-driven: هر rule در publish_list کانفیگ باید یک DNAT
+        متناظر در ruleset واقعی nftables داشته باشد.
+
+        برای هر PublishRule، بررسی می‌کنیم که private_address و private_port آن
+        (مقصد DNAT) در یکی از قوانین prerouting ظاهر شده باشد. اینطوری مطمئن
+        می‌شویم آنچه در config تعریف شده واقعاً اعمال شده است.
+        """
+        name = "publish_list applied (config ↔ nftables)"
+        overlay = self._node_config.overlay if self._node_config else None
+        publish_list = overlay.publish_list if overlay else []
+
+        if not publish_list:
+            return CheckResult(
+                name=name, status=STATUS_PASS,
+                details="هیچ publish_list در config تعریف نشده — چیزی برای بررسی نیست",
+                raw_output="",
+            )
+
+        # استخراج همه قوانین DNAT از prerouting
+        prerouting_blocks = extract_chain_bodies(ruleset, "prerouting")
+        all_content = "\n".join(prerouting_blocks)
+        dnat_lines = [l.strip() for l in all_content.splitlines() if "dnat" in l.lower()]
+
+        applied: List[str] = []
+        missing: List[str] = []
+        for rule in publish_list:
+            priv_ip = rule.private_address
+            priv_port = str(rule.private_port)
+            label = f"{rule.public_address}:{rule.public_port}→{priv_ip}:{priv_port}"
+            # یک DNAT متناظر باید مقصدش priv_ip[:priv_port] باشد
+            found = False
+            for dline in dnat_lines:
+                da = _RE_DNAT_TO.search(dline)
+                if not da:
+                    continue
+                target = da.group(1)
+                if target == f"{priv_ip}:{priv_port}" or target == priv_ip:
+                    found = True
+                    break
+            if found:
+                applied.append(label)
+            else:
+                missing.append(label)
+
+        total = len(publish_list)
+        if not missing:
+            return CheckResult(
+                name=name, status=STATUS_PASS,
+                details=f"هر {total} publish rule در nftables اعمال شده: {', '.join(applied[:5])}",
+                raw_output=all_content.strip()[:400],
+            )
+        return CheckResult(
+            name=name, status=STATUS_FAIL,
+            details=(
+                f"{len(missing)}/{total} publish rule در nftables یافت نشد — "
+                f"این سرویس‌ها publish نشده‌اند: {', '.join(missing[:5])}"
+            ),
+            is_critical=True,
+            raw_output=all_content.strip()[:400],
+        )
+
+    def _check_access_list_applied(self, ruleset: str) -> CheckResult:
+        """تأیید config-driven: هر IP در access_list کانفیگ باید در ruleset واقعی
+        nftables ظاهر شده باشد.
+
+        access_list مجموعه IPهایی است که اجازه دسترسی دارند. این بررسی تأیید
+        می‌کند که این سیاست‌ها واقعاً در فایروال بارگذاری شده‌اند — نه اینکه فقط
+        در config.json تعریف شده باشند.
+        """
+        name = "access_list applied (config ↔ nftables)"
+        overlay = self._node_config.overlay if self._node_config else None
+        access_list = overlay.access_list if overlay else []
+
+        if not access_list:
+            return CheckResult(
+                name=name, status=STATUS_PASS,
+                details="هیچ access_list در config تعریف نشده — چیزی برای بررسی نیست",
+                raw_output="",
+            )
+
+        # اگر ruleset خالی است اما access_list تعریف شده → سیاست‌ها اعمال نشده‌اند
+        if not ruleset.strip():
+            return CheckResult(
+                name=name, status=STATUS_FAIL,
+                details=(
+                    f"access_list شامل {len(access_list)} IP است اما ruleset nftables "
+                    "خالی است — هیچ‌کدام از سیاست‌های دسترسی اعمال نشده‌اند. "
+                    "همه ترافیک به‌صورت پیش‌فرض مجاز است."
+                ),
+                is_critical=True,
+                raw_output="",
+            )
+
+        present: List[str] = []
+        missing: List[str] = []
+        for ip in access_list:
+            # IP را بدون prefix مقایسه می‌کنیم تا 1.2.3.4 و 1.2.3.4/32 هر دو match شوند
+            ip_base = ip.split("/")[0]
+            if ip_base in ruleset:
+                present.append(ip)
+            else:
+                missing.append(ip)
+
+        total = len(access_list)
+        if not missing:
+            return CheckResult(
+                name=name, status=STATUS_PASS,
+                details=f"هر {total} IP در access_list در ruleset اعمال شده",
+                raw_output="",
+            )
+        # اگر بعضی present و بعضی missing → WARN؛ اگر هیچ‌کدام present نبود → FAIL
+        status = STATUS_FAIL if not present else STATUS_WARN
+        return CheckResult(
+            name=name, status=status,
+            details=(
+                f"{len(missing)}/{total} IP از access_list در ruleset یافت نشد: "
+                f"{', '.join(missing[:6])}"
+            ),
+            is_critical=(status == STATUS_FAIL),
+            raw_output="",
+        )
 
     # --- Inner-specific ---
 
