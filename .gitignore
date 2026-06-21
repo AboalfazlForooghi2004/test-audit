@@ -16,6 +16,9 @@ build/
 venv/
 env/
 
+# Kiro specs (محلی — به گیت‌هاب نرود)
+.kiro/specs/
+
 # IDE
 .vscode/
 .idea/
